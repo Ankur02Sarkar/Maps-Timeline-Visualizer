@@ -23,6 +23,7 @@ function localRoute(rootRelative, ownRoot = ROOT) {
 
 const ROUTES = {
   '/render/renderer.js': localRoute('src/render/renderer.js'),
+  '/render/mercator.js': localRoute('src/planner/mercator.js'),
   '/render/renderer.css': localRoute('src/render/renderer.css'),
   '/fonts/archivo-latin-wght-normal.woff2': {
     file: path.join(

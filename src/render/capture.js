@@ -80,11 +80,12 @@ async function launchBrowser() {
   }
 }
 
-async function openRenderPage(plan, { log = () => {} } = {}) {
+export async function openRenderPage(plan, { log = () => {}, warm = false } = {}) {
   const { width, height } = plan.meta;
   const server = await startRenderServer(plan);
   const logs = [];
   const errors = [];
+  const openedAt = Date.now();
   const browser = await launchBrowser();
   let page;
   try {
@@ -101,6 +102,7 @@ async function openRenderPage(plan, { log = () => {} } = {}) {
       const text = `[${message.type()}] ${message.text()}`;
       logs.push(text);
       if (message.type() === 'error') errors.push(text);
+      if (message.type() === 'info' && message.text().startsWith('[recap]')) log(`  ${message.text()}`);
     });
     page.on('pageerror', (error) => {
       const text = `[pageerror] ${error.message}`;
@@ -113,7 +115,10 @@ async function openRenderPage(plan, { log = () => {} } = {}) {
       logs.push(`[requestfailed] ${request.url()} (${failure})`);
     });
 
-    await page.goto(server.url, { waitUntil: 'domcontentloaded', timeout: 60_000 });
+    await page.goto(`${server.url}/?warm=${warm ? '1' : '0'}`, {
+      waitUntil: 'domcontentloaded',
+      timeout: 60_000,
+    });
     try {
       await page.waitForFunction(() => window.__ready === true || window.__error, null, {
         timeout: 120_000,
@@ -129,7 +134,7 @@ async function openRenderPage(plan, { log = () => {} } = {}) {
       throw new Error(`Renderer failed: ${initError}\n${logs.slice(-8).join('\n')}`);
     }
     await page.evaluate(() => document.fonts.ready);
-    log('  renderer ready');
+    log(`  renderer ready in ${((Date.now() - openedAt) / 1000).toFixed(1)} s`);
 
     const cdp = await page.context().newCDPSession(page);
     return {
@@ -232,7 +237,7 @@ export async function captureVideo(plan, { outPath, log = () => {}, onProgress =
   ensureFfmpeg();
   await fsp.mkdir(path.dirname(path.resolve(outPath)), { recursive: true });
   const { fps, frameCount, width, height, durationMs } = plan.meta;
-  const session = await openRenderPage(plan, { log });
+  const session = await openRenderPage(plan, { log, warm: true });
   const startedAt = Date.now();
   const ff = spawnFfmpeg(outPath, fps, {
     crf: plan.meta.preview ? 21 : 18,

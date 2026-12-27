@@ -13,7 +13,7 @@ PERIOD  (default: latest year in the file)
 
 VIDEO
   --out FILE                  output MP4 (default: out/recap-<period>.mp4)
-  --duration SECONDS          video length (default: automatic; MVP: 12)
+  --duration SECONDS          video length (default: automatic, ~45–60 s for a year)
   --fps N                     frames per second (default: 30; preview: 24)
   --size WxH                  must be 9:16 (default: 1080x1920)
   --title TEXT                card title (default: "My Journey")
@@ -21,7 +21,7 @@ VIDEO
   --labels, --no-labels       show or hide place labels (default: show)
   --preview                   fast 540x960 draft at 24 fps
   --still SECONDS             render one PNG frame instead of a video
-  --inspect                   print the computed plan summary and exit
+  --inspect, --plan           print the computed chapter plan and exit
   --basemap openfreemap       real map provider (default: openfreemap)
 
   -h, --help                  show this help
@@ -46,6 +46,7 @@ const BOOL_FLAGS = {
   '--version': 'version',
   '-v': 'version',
   '--inspect': 'inspect',
+  '--plan': 'inspect',
 };
 
 const VALUE_FLAGS = {

@@ -1,6 +1,6 @@
 {
   "name": "timeline-recap",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Turn a Google Maps Timeline export into a real-map recap video.",
   "type": "module",
   "private": true,

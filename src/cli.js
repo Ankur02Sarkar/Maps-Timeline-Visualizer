@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { loadDataset, datasetSummary } from './timeline/parse.js';
 import { resolvePeriod, selectPeriod } from './timeline/select.js';
 import { buildPlan } from './planner/plan.js';
+import { resolveGeocodeRequests } from './planner/geocode.js';
 import { captureStill, captureVideo } from './render/capture.js';
 import {
   HELP_TEXT,
@@ -25,6 +26,35 @@ function describeSelection(selection) {
   return `${fmtInt(selection.pathPoints.length)} path points, ${fmtInt(selection.visits.length)} visits, ${fmtInt(selection.activities.length)} activities`;
 }
 
+function chapterSummary(chapter) {
+  return {
+    id: chapter.id,
+    kind: chapter.kind,
+    title: chapter.title,
+    tripId: chapter.tripId,
+    dateStart: chapter.dateStart,
+    dateEnd: chapter.dateEnd,
+    startMs: chapter.startMs,
+    endMs: chapter.endMs,
+    transitionMs: chapter.transitionMs,
+    drawStartMs: chapter.drawStartMs,
+    drawEndMs: chapter.drawEndMs,
+    steps: chapter.steps.map((s) =>
+      s.type === 'arc'
+        ? { id: s.id, type: 'arc', km: s.km, fromDate: s.fromDate, toDate: s.toDate }
+        : {
+            id: s.id,
+            type: 'ground',
+            km: s.lengthKm,
+            points: s.pointCount,
+            startDate: s.startDateKey,
+            endDate: s.endDateKey,
+          },
+    ),
+    camera: chapter.camera,
+  };
+}
+
 export function planSummary(plan) {
   return {
     period: {
@@ -37,6 +67,7 @@ export function planSummary(plan) {
       height: plan.meta.height,
       fps: plan.meta.fps,
       durationMs: plan.meta.durationMs,
+      autoDuration: plan.meta.autoDuration,
       frames: plan.meta.frameCount,
     },
     title: plan.meta.title,
@@ -44,22 +75,25 @@ export function planSummary(plan) {
     basemap: plan.meta.basemap,
     attribution: plan.meta.attribution,
     stats: plan.stats,
-    timing: plan.timing,
     camera: plan.camera,
-    route: {
-      trails: plan.route.trails.length,
-      teleports: plan.route.teleports.length,
-      totalLengthKm: plan.route.totalLengthKm,
-    },
-    chapters: plan.chapters.map((c) => ({
-      id: c.id,
-      title: c.title,
-      startMs: c.startMs,
-      endMs: c.endMs,
-      bounds: c.camera?.bounds ?? null,
+    trips: plan.trips.map((t) => ({
+      id: t.id,
+      index: t.index,
+      title: t.title,
+      startDate: t.startDate,
+      endDate: t.endDate,
+      chapters: t.chapterIds,
     })),
-    labels: plan.labels.map((l) => ({ id: l.id, text: l.text, revealProgress: l.revealProgress })),
-    teleports: plan.route.teleports,
+    chapters: plan.chapters.map(chapterSummary),
+    route: plan.route,
+    labels: plan.labels.map((l) => ({
+      id: l.id,
+      chapterId: l.chapterId,
+      text: l.text,
+      tone: l.tone,
+      revealProgress: l.revealProgress,
+    })),
+    labelRequests: plan.labelRequests,
   };
 }
 
@@ -91,21 +125,30 @@ export async function runCli(argv, { cwd = process.cwd() } = {}) {
   const units = opts.units ?? 'km';
   const basemap = opts.basemap ?? 'openfreemap';
 
+  const planOptions = {
+    dataset,
+    width: size.width,
+    height: size.height,
+    fps,
+    durationSec,
+    title: opts.title,
+    units,
+    labels: opts.labels !== false,
+    basemap,
+  };
+
   let plan;
   try {
-    plan = buildPlan(selection, {
-      dataset,
-      width: size.width,
-      height: size.height,
-      fps,
-      durationSec,
-      title: opts.title,
-      units,
-      labels: opts.labels !== false,
-      basemap,
-    });
+    plan = buildPlan(selection, planOptions);
   } catch (error) {
     throw new Error(error.message);
+  }
+
+  if (opts.labels !== false && plan.labelRequests.length > 0) {
+    const { names } = await resolveGeocodeRequests(plan.labelRequests, {
+      log: (line) => console.log(line),
+    });
+    plan = buildPlan(selection, { ...planOptions, names });
   }
   plan.meta.preview = isPreview;
 
@@ -117,7 +160,10 @@ export async function runCli(argv, { cwd = process.cwd() } = {}) {
     `Selection: ${period.label} (${period.startDate} → ${period.endDate}) · ${describeSelection(selection)}`,
   );
   console.log(
-    `Journey: ${plan.route.trails.length} ground trails · ${plan.route.teleports.length} transit gaps · ${formatDistanceValue(plan.stats.distanceKm, units)} ${units} recorded · ${plan.stats.days} days · ${plan.stats.places} places`,
+    `Journey: ${fmtInt(plan.route.trailCount)} ground trails · ${plan.route.arcs.length} transit arcs · ${formatDistanceValue(plan.stats.distanceKm, units)} ${units} recorded · ${plan.stats.days} days · ${plan.stats.places} places`,
+  );
+  console.log(
+    `Chapters: ${plan.chapters.length} · ${plan.trips.length} trip${plan.trips.length === 1 ? '' : 's'} · ${(plan.meta.durationMs / 1000).toFixed(1)} s ${plan.meta.autoDuration ? 'auto' : 'requested'}`,
   );
 
   if (opts.inspect) {

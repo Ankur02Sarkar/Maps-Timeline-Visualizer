@@ -1,6 +1,8 @@
-import { haversineKm, kmToMiles } from '../timeline/geo.js';
+import { kmToMiles } from '../timeline/geo.js';
 import { buildTrace } from '../journey/trace.js';
 import { computeStats } from '../journey/stats.js';
+import { buildChapterPlan, DEFAULT_MAX_ZOOM, defaultPadding } from './chapters.js';
+import { buildLabelPlan } from './labels.js';
 
 export const BASEMAPS = {
   openfreemap: {
@@ -12,144 +14,64 @@ export const BASEMAPS = {
 
 const VALID_UNITS = new Set(['km', 'mi']);
 
-function clamp(n, lo, hi) {
-  return Math.max(lo, Math.min(hi, n));
-}
-
 function plural(n, word) {
   return `${n} ${word}${n === 1 ? '' : 's'}`;
 }
 
-function boundsFromSelection(selection, trace) {
-  let west = Infinity;
-  let south = Infinity;
-  let east = -Infinity;
-  let north = -Infinity;
-  const extend = (lat, lon) => {
-    if (lon < west) west = lon;
-    if (lon > east) east = lon;
-    if (lat < south) south = lat;
-    if (lat > north) north = lat;
-  };
-  for (const p of selection.pathPoints) extend(p.lat, p.lon);
-  for (const v of selection.visits) extend(v.lat, v.lon);
-  for (const a of selection.activities) {
-    extend(a.from.lat, a.from.lon);
-    extend(a.to.lat, a.to.lon);
+function emptyLabelPlan(chapterPlan) {
+  const chapterTexts = {};
+  for (const chapter of chapterPlan.chapters) {
+    chapterTexts[chapter.id] = { chipTitle: null, placeNames: [] };
   }
-  if (!Number.isFinite(west) && trace.bounds) {
-    [west, south, east, north] = trace.bounds;
+  const tripTexts = {};
+  for (const trip of chapterPlan.trips) {
+    tripTexts[trip.id] = {
+      title: `Trip ${trip.index} · ${trip.startDate} → ${trip.endDate}`,
+      placeNames: [],
+    };
   }
-  if (!Number.isFinite(west)) return [77, 12, 78, 13];
-  // Give a degenerate bounds a little room to breathe.
-  if (east - west < 0.004) {
-    west -= 0.002;
-    east += 0.002;
-  }
-  if (north - south < 0.004) {
-    south -= 0.002;
-    north += 0.002;
-  }
-  return [west, south, east, north];
+  return { labels: [], labelRequests: [], chapterTexts, tripTexts };
 }
 
-function nearestProgressTo(trails, anchor, totalLengthKm) {
-  if (!trails.length || totalLengthKm <= 0) return null;
-  let best = Infinity;
-  let bestProgress = null;
-  let firstNearProgress = null;
-  const NEAR_KM = 0.25;
-  const cosLat = Math.cos((anchor.lat * Math.PI) / 180);
-  for (const trail of trails) {
-    const span = Math.max(1e-9, trail.endProgress - trail.startProgress);
-    let before = 0;
-    for (let i = 1; i < trail.coords.length; i += 1) {
-      const a = trail.coords[i - 1];
-      const b = trail.coords[i];
-      const segLen = haversineKm(
-        { lat: a[1], lon: a[0] },
-        { lat: b[1], lon: b[0] },
-      );
-      const ax = a[0] * cosLat;
-      const ay = a[1];
-      const bx = b[0] * cosLat;
-      const by = b[1];
-      const px = anchor.lon * cosLat;
-      const py = anchor.lat;
-      const dx = bx - ax;
-      const dy = by - ay;
-      const len2 = dx * dx + dy * dy;
-      const t = len2 > 0 ? clamp(((px - ax) * dx + (py - ay) * dy) / len2, 0, 1) : 0;
-      const closest = { lat: ay + dy * t, lon: (ax + dx * t) / cosLat };
-      const dist = haversineKm(closest, anchor);
-      const inside = trail.lengthKm > 0 ? (before + segLen * t) / trail.lengthKm : 0;
-      const progress = trail.startProgress + clamp(inside, 0, 1) * span;
-      if (dist <= NEAR_KM && firstNearProgress == null) firstNearProgress = progress;
-      if (dist < best) {
-        best = dist;
-        bestProgress = progress;
-      }
-      before += segLen;
-    }
+function cleanStep(step) {
+  if (step.type === 'arc') {
+    return {
+      id: step.id,
+      type: 'arc',
+      from: step.from,
+      to: step.to,
+      coords: step.coords,
+      lengthKm: step.lengthKm,
+      km: step.km,
+      fromDate: step.fromDate,
+      toDate: step.toDate,
+      reason: step.reason,
+      weight: Number(step.weight.toFixed(4)),
+    };
   }
-  if (firstNearProgress != null) return clamp(firstNearProgress, 0, 0.98);
-  if (!Number.isFinite(best) || best > 0.6) return null;
-  return clamp(bestProgress, 0, 0.98);
-}
-
-function buildLabels(dataset, selection, trails, totalLengthKm, enabled) {
-  if (!enabled) return [];
-  const labels = [];
-  const anchors = dataset.frequentPlaces.filter(
-    (f) => f.label === 'HOME' || f.label === 'WORK',
-  );
-  const seen = new Set();
-  for (const anchor of anchors) {
-    if (seen.has(anchor.label)) continue;
-    let visited = 0;
-    for (const v of selection.visits) {
-      if (haversineKm(v, anchor) <= 0.2) visited += 1;
-    }
-    if (!visited) {
-      for (const p of selection.pathPoints) {
-        if (haversineKm(p, anchor) <= 0.3) {
-          visited += 1;
-          break;
-        }
-      }
-    }
-    if (!visited) continue;
-    seen.add(anchor.label);
-    const progress = nearestProgressTo(trails, anchor, totalLengthKm) ?? 0.02;
-    labels.push({
-      id: anchor.label.toLowerCase(),
-      text: anchor.label === 'HOME' ? 'Home' : 'Work',
-      coord: [Number(anchor.lon.toFixed(6)), Number(anchor.lat.toFixed(6))],
-      tone: anchor.label === 'HOME' ? 'accent' : 'dark',
-      revealProgress: Number(progress.toFixed(4)),
-      priority: anchor.label === 'HOME' ? 2 : 1,
-    });
-  }
-  return labels.sort((a, b) => b.priority - a.priority);
-}
-
-function cleanTrailForPlan(trail) {
   return {
-    id: trail.id,
-    kind: trail.kind,
-    coords: trail.coords,
-    times: trail.times,
-    dates: trail.dates,
-    lengthKm: trail.lengthKm,
-    startProgress: Number(trail.startProgress.toFixed(6)),
-    endProgress: Number(trail.endProgress.toFixed(6)),
-    startMs: trail.startMs,
-    endMs: trail.endMs,
-    startDateKey: trail.startDateKey,
-    endDateKey: trail.endDateKey,
+    id: step.id,
+    type: 'ground',
+    trailId: step.trailId,
+    coords: step.coords,
+    times: step.times,
+    dates: step.dates,
+    lengthKm: step.lengthKm,
+    pointCount: step.pointCount,
+    startMs: step.startMs,
+    endMs: step.endMs,
+    startDateKey: step.startDateKey,
+    endDateKey: step.endDateKey,
+    weight: Number(step.weight.toFixed(4)),
   };
 }
 
+/**
+ * Compose the deterministic render plan: chapters, cameras, steps, timing,
+ * labels and summary stats. Pass `names` (geocodeKey -> short name) to attach
+ * reverse-geocoded place labels; call once without names to read
+ * `plan.labelRequests`.
+ */
 export function buildPlan(selection, options = {}) {
   const width = Math.round(options.width ?? 1080);
   const height = Math.round(options.height ?? 1920);
@@ -160,35 +82,93 @@ export function buildPlan(selection, options = {}) {
   const basemapKey = options.basemap ?? 'openfreemap';
   const basemap = BASEMAPS[basemapKey];
   if (!basemap) {
-    throw new Error(`Unknown --basemap "${basemapKey}". Use one of: ${Object.keys(BASEMAPS).join(', ')}.`);
+    throw new Error(
+      `Unknown --basemap "${basemapKey}". Use one of: ${Object.keys(BASEMAPS).join(', ')}.`,
+    );
   }
-
-  const period = selection.period;
+  if (options.durationSec != null) {
+    const d = Number(options.durationSec);
+    if (!Number.isFinite(d) || d < 3 || d > 180) {
+      throw new Error(`Invalid duration. Use between 3 and 180 seconds (got ${options.durationSec}).`);
+    }
+  }
+  if (width * 16 !== height * 9) {
+    throw new Error(`Unsupported output size ${width}x${height}. Timeline recap videos are always 9:16.`);
+  }
   const dataset = options.dataset;
   if (!dataset) throw new Error('buildPlan requires options.dataset for frequent-place labels.');
 
+  const period = selection.period;
   const trace = buildTrace(selection);
   const stats = computeStats(selection, trace);
+  const padding = defaultPadding(width, height);
 
-  const durationSec = options.durationSec != null ? Number(options.durationSec) : 12;
-  if (!Number.isFinite(durationSec) || durationSec < 3 || durationSec > 180) {
-    throw new Error(`Invalid duration. Use between 3 and 180 seconds (got ${options.durationSec}).`);
-  }
-  const frameCount = Math.round(durationSec * fps);
-  const durationMs = Math.round((frameCount / fps) * 1000);
-  const introMs = Math.min(1400, durationMs * 0.16);
-  const outroMs = Math.min(2200, durationMs * 0.2);
-  const drawStartMs = Math.round(introMs * 0.75);
-  const drawEndMs = Math.max(drawStartMs + 1000, Math.round(durationMs - outroMs));
+  const chapterPlan = buildChapterPlan(selection, trace, dataset, {
+    width,
+    height,
+    fps,
+    padding,
+    maxZoom: options.maxZoom ?? DEFAULT_MAX_ZOOM,
+    durationSec: options.durationSec,
+  });
+  const labelPlan = options.labels === false
+    ? emptyLabelPlan(chapterPlan)
+    : buildLabelPlan({
+        selection,
+        dataset,
+        chapterPlan,
+        names: options.names ?? {},
+      });
 
-  const padding = {
-    top: Math.round(height * 0.115),
-    right: Math.round(width * 0.085),
-    bottom: Math.round(height * 0.285),
-    left: Math.round(width * 0.085),
-  };
-  const bounds = boundsFromSelection(selection, trace);
-  const labels = buildLabels(dataset, selection, trace.trails, trace.totalLengthKm, options.labels !== false);
+  const chapters = chapterPlan.chapters.map((chapter) => {
+    const meta = labelPlan.chapterTexts[chapter.id] ?? { chipTitle: null, placeNames: [] };
+    return {
+      id: chapter.id,
+      kind: chapter.kind,
+      tripId: chapter.tripId ?? null,
+      tripIndex: chapter.tripIndex ?? null,
+      title: meta.chipTitle,
+      chipTitle: meta.chipTitle,
+      placeNames: meta.placeNames,
+      dateStart: chapter.dateStart,
+      dateEnd: chapter.dateEnd,
+      startMs: chapter.startMs,
+      endMs: chapter.endMs,
+      durationMs: chapter.durationMs,
+      transitionMs: chapter.transitionMs,
+      holdMs: chapter.holdMs,
+      drawStartMs: chapter.drawStartMs,
+      drawEndMs: chapter.drawEndMs,
+      camera: {
+        center: chapter.camera.center,
+        zoom: chapter.camera.zoom,
+        bounds: chapter.camera.bounds,
+      },
+      steps: chapter.steps.map(cleanStep),
+    };
+  });
+
+  const durationMs = chapters.length ? chapters[chapters.length - 1].endMs : 0;
+  const frameCount = Math.round((durationMs / 1000) * fps);
+  const trips = chapterPlan.trips.map((trip) => {
+    const text = labelPlan.tripTexts[trip.id];
+    return {
+      id: trip.id,
+      index: trip.index,
+      title: text?.title ?? `Trip ${trip.index}`,
+      startDate: trip.startDate,
+      endDate: trip.endDate,
+      startMs: trip.startMs,
+      endMs: trip.endMs,
+      chapterIds: trip.chapterIds,
+      placeNames: text?.placeNames ?? [],
+    };
+  });
+
+  const allSteps = chapters.flatMap((c) => c.steps);
+  const groundSteps = allSteps.filter((s) => s.type === 'ground');
+  const arcSteps = allSteps.filter((s) => s.type === 'arc');
+  const overviewChapter = chapters.find((c) => c.kind === 'overview') ?? null;
 
   const distanceValue = units === 'mi' ? kmToMiles(stats.distanceKm) : stats.distanceKm;
   const statsBits = [];
@@ -196,7 +176,7 @@ export function buildPlan(selection, options = {}) {
   if (stats.places > 0) statsBits.push(plural(stats.places, 'place'));
 
   return {
-    version: 1,
+    version: 2,
     meta: {
       title,
       periodLabel: period.label,
@@ -208,6 +188,7 @@ export function buildPlan(selection, options = {}) {
       fps,
       frameCount,
       durationMs,
+      autoDuration: options.durationSec == null,
       basemap: basemapKey,
       basemapStyleUrl: basemap.styleUrl,
       attribution: basemap.attribution,
@@ -221,34 +202,45 @@ export function buildPlan(selection, options = {}) {
       recordedDistanceKm: Number(stats.activityDistanceKm.toFixed(2)),
       pathDistanceKm: Number(stats.pathDistanceKm.toFixed(2)),
     },
-    timing: {
-      introMs: Math.round(introMs),
-      outroMs: Math.round(outroMs),
-      drawStartMs,
-      drawEndMs,
-    },
     camera: {
-      bounds,
       padding,
-      maxZoom: options.maxZoom ?? 13.5,
+      maxZoom: options.maxZoom ?? DEFAULT_MAX_ZOOM,
+      overviewBounds: chapterPlan.overallBounds,
+      overviewCamera: overviewChapter?.camera ?? chapters[0]?.camera ?? null,
+      homeSource: chapterPlan.homeSource,
+      baseAnchor: {
+        lon: Number(chapterPlan.baseAnchor.lon.toFixed(6)),
+        lat: Number(chapterPlan.baseAnchor.lat.toFixed(6)),
+      },
     },
+    trips,
+    chapters,
+    labels: labelPlan.labels.map((label) => ({
+      id: label.id,
+      chapterId: label.chapterId,
+      kind: label.kind,
+      text: label.text,
+      coord: label.coord,
+      tone: label.tone,
+      priority: label.priority,
+      revealProgress: label.revealProgress,
+    })),
+    labelRequests: labelPlan.labelRequests,
     route: {
-      trails: trace.trails.map(cleanTrailForPlan),
-      teleports: trace.teleports.map((t) => ({
-        id: t.id,
-        from: [Number(t.from.lon.toFixed(6)), Number(t.from.lat.toFixed(6))],
-        to: [Number(t.to.lon.toFixed(6)), Number(t.to.lat.toFixed(6))],
-        fromDate: t.from.dateKey,
-        toDate: t.to.dateKey,
-        km: t.km,
-        reason: t.reason,
-      })),
+      trailCount: trace.trails.length,
+      teleportCount: trace.teleports.length,
       totalLengthKm: trace.totalLengthKm,
-      drawStartMs,
-      drawEndMs,
+      groundSteps: groundSteps.length,
+      groundStepKm: Number(groundSteps.reduce((sum, s) => sum + s.lengthKm, 0).toFixed(2)),
+      arcs: arcSteps.map((s) => ({
+        id: s.id,
+        from: s.from,
+        to: s.to,
+        km: s.km,
+        fromDate: s.fromDate,
+        toDate: s.toDate,
+      })),
     },
-    labels,
-    chapters: [],
     source: {
       periodKind: period.kind,
       startDate: selection.bounds.startDate,

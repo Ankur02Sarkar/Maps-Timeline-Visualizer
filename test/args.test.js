@@ -19,6 +19,8 @@ test('parseArgs handles options, equals syntax, shortcuts and positionals', () =
   assert.equal(opts.week, '2026-W11');
   assert.equal(opts.labels, false);
   assert.equal(opts.out, 'later.mp4');
+  assert.equal(parseArgs(['Timeline.json', '--plan']).opts.inspect, true);
+  assert.equal(parseArgs(['Timeline.json', '--inspect']).opts.inspect, true);
 });
 
 test('parseArgs rejects unknown flags, missing values and extra inputs', () => {
