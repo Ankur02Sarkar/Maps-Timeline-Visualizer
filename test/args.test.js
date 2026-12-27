@@ -21,6 +21,21 @@ test('parseArgs handles options, equals syntax, shortcuts and positionals', () =
   assert.equal(opts.out, 'later.mp4');
   assert.equal(parseArgs(['Timeline.json', '--plan']).opts.inspect, true);
   assert.equal(parseArgs(['Timeline.json', '--inspect']).opts.inspect, true);
+  const extra = parseArgs([
+    'Timeline.json',
+    '--near',
+    'Bengaluru',
+    '--radius',
+    '30',
+    '--music',
+    'track.mp3',
+    '--basemap',
+    'carto',
+  ]);
+  assert.equal(extra.opts.near, 'Bengaluru');
+  assert.equal(extra.opts.radius, '30');
+  assert.equal(extra.opts.music, 'track.mp3');
+  assert.equal(extra.opts.basemap, 'carto');
 });
 
 test('parseArgs rejects unknown flags, missing values and extra inputs', () => {

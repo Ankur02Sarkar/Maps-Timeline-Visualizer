@@ -187,6 +187,23 @@ test('duration, units, title, label and 9:16 options are respected', () => {
   assert.throws(() => buildPlan(selection, { dataset: ds, width: 1920, height: 1080 }), /always 9:16/);
   assert.throws(() => buildPlan(selection, { dataset: ds, units: 'leagues' }), /Invalid --units/);
   assert.throws(() => buildPlan(selection, { dataset: ds, durationSec: 2 }), /Invalid duration/);
+  assert.throws(() => buildPlan(selection, { dataset: ds, basemap: 'nope' }), /Unknown --basemap/);
+
+  const carto = buildPlan(selection, {
+    dataset: ds,
+    basemap: 'carto',
+    cartoKey: 'test-key',
+  });
+  assert.equal(
+    carto.meta.basemapStyleUrl,
+    'https://basemaps.cartocdn.com/gl/positron-gl-style/style.json?key=test-key',
+  );
+  assert.equal(carto.meta.attribution, '© OpenStreetMap contributors © CARTO');
+  const cartoNoKey = buildPlan(selection, { dataset: ds, basemap: 'carto', cartoKey: '' });
+  assert.equal(
+    cartoNoKey.meta.basemapStyleUrl,
+    'https://basemaps.cartocdn.com/gl/positron-gl-style/style.json',
+  );
 });
 
 test('a selection confined to the home city skips the India overview', () => {

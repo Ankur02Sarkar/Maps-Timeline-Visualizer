@@ -18,11 +18,14 @@ VIDEO
   --size WxH                  must be 9:16 (default: 1080x1920)
   --title TEXT                card title (default: "My Journey")
   --units km|mi               distance units (default: km)
+  --near PLACE|lat,lon        focus on one area (place name, Home/Work, or "12.97,77.59")
+  --radius KM                 radius for --near (default: 50; implies --near Home if omitted)
+  --music FILE                optional audio track for the MP4 (looped, trimmed, faded)
   --labels, --no-labels       show or hide place labels (default: show)
   --preview                   fast 540x960 draft at 24 fps
   --still SECONDS             render one PNG frame instead of a video
   --inspect, --plan           print the computed chapter plan and exit
-  --basemap openfreemap       real map provider (default: openfreemap)
+  --basemap openfreemap|carto  map provider (default: openfreemap; carto uses CARTO_API_KEY if set)
 
   -h, --help                  show this help
   -v, --version               show version
@@ -33,6 +36,8 @@ EXAMPLES
   recap Timeline.json --period week --week 2026-W11
   recap Timeline.json --period range --from 2026-03-10 --to 2026-03-18
   recap Timeline.json --period year --preview
+  recap Timeline.json --near Bengaluru --radius 30
+  recap Timeline.json --music soundtrack.mp3 --out out/2026-with-music.mp4
 
 The video is always 9:16. Internet access is required for map tiles.
 `;
@@ -65,6 +70,9 @@ const VALUE_FLAGS = {
   '--units': 'units',
   '--still': 'still',
   '--basemap': 'basemap',
+  '--near': 'near',
+  '--radius': 'radius',
+  '--music': 'music',
 };
 
 export function parseArgs(argv) {

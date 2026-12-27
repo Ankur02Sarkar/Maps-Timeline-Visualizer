@@ -240,6 +240,85 @@ function applyReferenceStyle(map) {
   });
 }
 
+/** Recolour the CARTO Positron (Protomaps schema) style to the same palette. */
+function applyCartoReferenceStyle(map) {
+  const layers = map.getStyle().layers ?? [];
+  const paint = (id, props) => {
+    for (const [key, value] of Object.entries(props)) {
+      try {
+        map.setPaintProperty(id, key, value);
+      } catch {
+        /* Layer sets differ between style releases; skip what is absent. */
+      }
+    }
+  };
+  const layout = (id, props) => {
+    for (const [key, value] of Object.entries(props)) {
+      try {
+        map.setLayoutProperty(id, key, value);
+      } catch {
+        /* ignore */
+      }
+    }
+  };
+
+  paint('background', { 'background-color': '#f5f1e6' });
+  paint('landcover', { 'fill-color': '#e2ead3', 'fill-opacity': 0.9 });
+  paint('landuse', { 'fill-color': '#e8edd9', 'fill-opacity': 0.75 });
+  paint('park_national_park', { 'fill-color': '#dfe9cc', 'fill-opacity': 0.9 });
+  paint('park_nature_reserve', { 'fill-color': '#dfe9cc', 'fill-opacity': 0.85 });
+  paint('landuse_residential', { 'fill-color': '#f2ecdf', 'fill-opacity': 0.85 });
+  paint('water', { 'fill-color': '#79c7c6' });
+  paint('water_shadow', { 'fill-opacity': 0 });
+  paint('waterway', { 'line-color': '#8ed0cd' });
+  paint('building', { 'fill-color': '#e8dfcf', 'fill-outline-color': '#d9cfbc' });
+  paint('building-top', { 'fill-color': '#e8dfcf', 'fill-outline-color': '#d9cfbc' });
+  paint('boundary_county', { 'line-color': '#cdc2ad' });
+  paint('boundary_state', { 'line-color': '#c0b39a' });
+  paint('boundary_country_outline', { 'line-color': '#d8cdb8' });
+  paint('boundary_country_inner', { 'line-color': '#b4a68e' });
+
+  const halo = 'rgba(248, 244, 233, 0.94)';
+  for (const layer of layers) {
+    if (layer.type === 'line' && layer['source-layer'] === 'roads') {
+      const id = layer.id;
+      if (id.startsWith('aeroway')) {
+        paint(id, { 'line-color': id.includes('taxiway') ? '#f2ebdd' : '#fffdf7' });
+      } else if (id.includes('path')) {
+        paint(id, { 'line-color': '#eadfc9' });
+      } else if (id.includes('rail') && id.includes('dash')) {
+        paint(id, { 'line-color': '#faf6ec' });
+      } else if (id.includes('rail')) {
+        paint(id, { 'line-color': '#d6cbb8' });
+      } else if (id.includes('_case')) {
+        paint(id, { 'line-color': '#dccfb5' });
+      } else if (/(^|_)(mot|trunk|pri)_/.test(id) && id.includes('fill')) {
+        paint(id, { 'line-color': '#f8e8b5' });
+      } else if (id.includes('fill')) {
+        paint(id, { 'line-color': '#fffdf7' });
+      }
+      continue;
+    }
+    if (layer.type !== 'symbol') continue;
+    const source = layer['source-layer'];
+    const id = layer.id;
+    if (source === 'roads' || source === 'buildings' || source === 'pois') {
+      layout(id, { visibility: 'none' });
+    } else if (source === 'water' && id !== 'waterway_label') {
+      paint(id, { 'text-color': '#3d7da4', 'text-halo-color': halo, 'text-halo-width': 1.3 });
+    } else if (source === 'places') {
+      const light = id.includes('country') || id.includes('state') || id.includes('continent');
+      paint(id, {
+        'text-color': light ? '#7395b2' : '#33699b',
+        'text-halo-color': halo,
+        'text-halo-width': 1.5,
+      });
+    } else if (id === 'waterway_label') {
+      paint(id, { 'text-color': '#4f89ab', 'text-halo-color': halo, 'text-halo-width': 1.3 });
+    }
+  }
+}
+
 /* ------------------------------------------------------------------ */
 /* DOM and setup                                                       */
 /* ------------------------------------------------------------------ */
@@ -508,7 +587,7 @@ async function warmCameras() {
     const minSnapshotLength = width * height * 0.12;
     let snapshot = null;
     for (let attempt = 1; attempt <= 3 && !snapshot; attempt += 1) {
-      const timeoutMs = attempt === 1 ? 6000 : 8000;
+      const timeoutMs = attempt === 1 ? 5000 : 7000;
       const idle = waitForMapIdle(timeoutMs);
       map.jumpTo({ center: camera.center, zoom: camera.zoom, bearing: 0, pitch: 0 });
       map.triggerRepaint();
@@ -526,7 +605,8 @@ async function warmCameras() {
       }
       if (!snapshot) {
         retries += 1;
-        await pause(350 * attempt);
+        console.info(`[recap] re-requesting slow map view ${warmIndex + 1}/${targets.length} (attempt ${attempt + 1})`);
+        await pause(250 * attempt);
       }
     }
     if (snapshot) snapshots.set(key, snapshot);
@@ -1069,7 +1149,8 @@ async function init() {
     });
   });
 
-  applyReferenceStyle(map);
+  if (plan.meta.basemap === 'carto') applyCartoReferenceStyle(map);
+  else applyReferenceStyle(map);
   prepareSteps();
   addRouteLayers(map);
   map.resize();

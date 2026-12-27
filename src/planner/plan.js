@@ -7,8 +7,14 @@ import { buildLabelPlan } from './labels.js';
 export const BASEMAPS = {
   openfreemap: {
     name: 'OpenFreeMap Positron',
-    styleUrl: 'https://tiles.openfreemap.org/styles/positron',
+    styleUrl: () => 'https://tiles.openfreemap.org/styles/positron',
     attribution: 'OpenFreeMap © OpenMapTiles · Data from OpenStreetMap',
+  },
+  carto: {
+    name: 'CARTO Positron',
+    styleUrl: (cartoKey) =>
+      `https://basemaps.cartocdn.com/gl/positron-gl-style/style.json${cartoKey ? `?key=${encodeURIComponent(cartoKey)}` : ''}`,
+    attribution: '© OpenStreetMap contributors © CARTO',
   },
 };
 
@@ -86,6 +92,10 @@ export function buildPlan(selection, options = {}) {
       `Unknown --basemap "${basemapKey}". Use one of: ${Object.keys(BASEMAPS).join(', ')}.`,
     );
   }
+  const styleUrl =
+    basemapKey === 'carto'
+      ? basemap.styleUrl(options.cartoKey ?? process.env.CARTO_API_KEY ?? '')
+      : basemap.styleUrl();
   if (options.durationSec != null) {
     const d = Number(options.durationSec);
     if (!Number.isFinite(d) || d < 3 || d > 180) {
@@ -99,10 +109,17 @@ export function buildPlan(selection, options = {}) {
   if (!dataset) throw new Error('buildPlan requires options.dataset for frequent-place labels.');
 
   const period = selection.period;
-  const trace = buildTrace(selection);
+  // A --near selection has already dropped points outside the circle, so
+  // reconnect only continuous local movement: split at long pauses and never
+  // draw transit arcs between unrelated days in the same city.
+  const trace = buildTrace(
+    selection,
+    selection.near ? { gapHours: 4, suppressTeleports: true } : undefined,
+  );
   const stats = computeStats(selection, trace);
   const padding = defaultPadding(width, height);
 
+  const focus = options.focus ?? (selection.near?.center ? selection.near : null);
   const chapterPlan = buildChapterPlan(selection, trace, dataset, {
     width,
     height,
@@ -110,6 +127,7 @@ export function buildPlan(selection, options = {}) {
     padding,
     maxZoom: options.maxZoom ?? DEFAULT_MAX_ZOOM,
     durationSec: options.durationSec,
+    focus,
   });
   const labelPlan = options.labels === false
     ? emptyLabelPlan(chapterPlan)
@@ -190,7 +208,7 @@ export function buildPlan(selection, options = {}) {
       durationMs,
       autoDuration: options.durationSec == null,
       basemap: basemapKey,
-      basemapStyleUrl: basemap.styleUrl,
+      basemapStyleUrl: styleUrl,
       attribution: basemap.attribution,
     },
     stats: {
@@ -212,6 +230,13 @@ export function buildPlan(selection, options = {}) {
         lon: Number(chapterPlan.baseAnchor.lon.toFixed(6)),
         lat: Number(chapterPlan.baseAnchor.lat.toFixed(6)),
       },
+      focus: focus
+        ? {
+            label: focus.label ?? null,
+            center: [Number(focus.center.lon.toFixed(6)), Number(focus.center.lat.toFixed(6))],
+            radiusKm: focus.radiusKm,
+          }
+        : null,
     },
     trips,
     chapters,
@@ -245,6 +270,16 @@ export function buildPlan(selection, options = {}) {
       periodKind: period.kind,
       startDate: selection.bounds.startDate,
       endDate: selection.bounds.endDate,
+      near: selection.near
+        ? {
+            label: selection.near.label ?? null,
+            center: {
+              lat: Number(selection.near.center.lat.toFixed(6)),
+              lon: Number(selection.near.center.lon.toFixed(6)),
+            },
+            radiusKm: selection.near.radiusKm,
+          }
+        : null,
     },
   };
 }

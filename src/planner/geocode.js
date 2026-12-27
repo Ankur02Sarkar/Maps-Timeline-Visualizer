@@ -84,6 +84,101 @@ async function saveGeocodeCache(cacheDir, cache) {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/** Parse "lat,lon" (spaces allowed) into a coordinate, or return null. */
+export function parseNearCoordinate(value) {
+  const m = /^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$/.exec(String(value));
+  if (!m) return null;
+  const lat = Number(m[1]);
+  const lon = Number(m[2]);
+  if (!Number.isFinite(lat) || !Number.isFinite(lon) || lat < -90 || lat > 90 || lon < -180 || lon > 180) {
+    return null;
+  }
+  return { lat, lon };
+}
+
+async function loadSearchCache(cacheDir) {
+  const file = path.join(cacheDir, 'geocode-search.json');
+  try {
+    const json = JSON.parse(await fs.readFile(file, 'utf8'));
+    if (json && json.version === 1 && json.entries && typeof json.entries === 'object') return json;
+  } catch {
+    /* no cache yet */
+  }
+  return { version: 1, entries: {} };
+}
+
+async function saveSearchCache(cacheDir, cache) {
+  await fs.mkdir(cacheDir, { recursive: true });
+  const file = path.join(cacheDir, 'geocode-search.json');
+  const tmp = `${file}.tmp`;
+  await fs.writeFile(tmp, JSON.stringify(cache, null, 2));
+  await fs.rename(tmp, file);
+}
+
+/**
+ * Resolve a --near value: "lat,lon", a named frequent place (Home/Work), or a
+ * place name looked up once through Nominatim search and cached locally.
+ */
+export async function resolveNearPlace(value, dataset, options = {}) {
+  const raw = String(value ?? '').trim();
+  if (!raw) throw new Error('--near needs a place name or coordinates like 12.9716,77.5946.');
+  const coords = parseNearCoordinate(raw);
+  if (coords) return { center: coords, label: `${coords.lat.toFixed(3)}, ${coords.lon.toFixed(3)}`, source: 'coords' };
+
+  const frequent = dataset.frequentPlaces ?? [];
+  const special = frequent.find((p) => p.label === raw.toUpperCase());
+  if (special) {
+    return {
+      center: { lat: special.lat, lon: special.lon },
+      label: special.label.charAt(0) + special.label.slice(1).toLowerCase(),
+      source: 'frequent',
+    };
+  }
+
+  if (raw.length > 120) throw new Error('--near value is too long. Use a place name or lat,lon coordinates.');
+  const cacheDir = options.cacheDir ?? process.env.RECAP_CACHE_DIR ?? DEFAULT_CACHE_DIR;
+  const now = options.now ?? Date.now;
+  const cache = await loadSearchCache(cacheDir);
+  const key = raw.toLowerCase();
+  const cached = cache.entries[key];
+  if (cached && now() - cached.fetchedAt < CACHE_TTL_MS) {
+    return { center: { ...cached.center }, label: cached.label, source: 'search-cache' };
+  }
+
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const url = `https://nominatim.openstreetmap.org/search?format=jsonv2&q=${encodeURIComponent(raw)}&limit=1&addressdetails=1`;
+  let result;
+  try {
+    const response = await fetchImpl(url, {
+      headers: {
+        'User-Agent': 'timeline-recap/0.3 (local CLI)',
+        'Accept-Language': 'en',
+      },
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const results = await response.json();
+    result = Array.isArray(results) ? results[0] : null;
+  } catch (error) {
+    throw new Error(
+      `Could not look up --near "${raw}" (${error?.message ?? error}). Check your connection or pass coordinates instead, e.g. --near 12.9716,77.5946.`,
+    );
+  }
+  const lat = Number(result?.lat);
+  const lon = Number(result?.lon);
+  if (!result || !Number.isFinite(lat) || !Number.isFinite(lon)) {
+    throw new Error(
+      `No place found for --near "${raw}". Try a nearby city name or pass coordinates (lat,lon).`,
+    );
+  }
+  const label = cleanName(result.name) ?? raw;
+  const center = { lat, lon };
+  cache.entries[key] = { label, center, displayName: result.display_name ?? null, fetchedAt: now() };
+  await saveSearchCache(cacheDir, cache).catch(() => {});
+  options.log?.(`Near place: ${raw} → ${label} (${lat.toFixed(4)}, ${lon.toFixed(4)})`);
+  return { center, label, source: 'search' };
+}
+
 /**
  * Resolve missing reverse-geocode requests through OSM Nominatim, one request
  * per second (usage policy), persisting successes in a local cache.
@@ -130,7 +225,7 @@ export async function resolveGeocodeRequests(requests, options = {}) {
     try {
       const response = await fetchImpl(url, {
         headers: {
-          'User-Agent': 'timeline-recap/0.2 (local CLI)',
+          'User-Agent': 'timeline-recap/0.3 (local CLI)',
           'Accept-Language': 'en',
         },
         signal: AbortSignal.timeout(15_000),

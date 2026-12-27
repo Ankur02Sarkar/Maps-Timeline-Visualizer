@@ -34,7 +34,8 @@ function samePosition(a, b) {
  * Teleports split the trace and are returned separately so the planner can draw
  * them as dashed transit arcs instead of ground routes.
  */
-export function buildTrace(selection) {
+export function buildTrace(selection, options = {}) {
+  const gapLimitMs = options.gapHours ? options.gapHours * HOUR_MS : null;
   const points = [...selection.pathPoints].sort(
     (a, b) => a.ms - b.ms || a.segmentIndex - b.segmentIndex,
   );
@@ -81,17 +82,20 @@ export function buildTrace(selection) {
   for (const p of points) {
     if (lastRaw) {
       const jump = isTeleportJump(lastRaw, p);
-      if (jump.teleport) {
+      const gapBreak = gapLimitMs != null && p.ms - lastRaw.ms > gapLimitMs;
+      if (jump.teleport || gapBreak) {
         finishRun();
-        teleports.push({
-          id: `teleport-${teleports.length}`,
-          from: { lat: lastRaw.lat, lon: lastRaw.lon, ms: lastRaw.ms, dateKey: lastRaw.dateKey },
-          to: { lat: p.lat, lon: p.lon, ms: p.ms, dateKey: p.dateKey },
-          km: Number(jump.km.toFixed(2)),
-          hours: Number(jump.hours.toFixed(2)),
-          reason: jump.reason,
-          afterTrailId: trails.length ? trails[trails.length - 1].id : null,
-        });
+        if (jump.teleport && !options.suppressTeleports) {
+          teleports.push({
+            id: `teleport-${teleports.length}`,
+            from: { lat: lastRaw.lat, lon: lastRaw.lon, ms: lastRaw.ms, dateKey: lastRaw.dateKey },
+            to: { lat: p.lat, lon: p.lon, ms: p.ms, dateKey: p.dateKey },
+            km: Number(jump.km.toFixed(2)),
+            hours: Number(jump.hours.toFixed(2)),
+            reason: jump.reason,
+            afterTrailId: trails.length ? trails[trails.length - 1].id : null,
+          });
+        }
         lastKept = null;
       }
     }

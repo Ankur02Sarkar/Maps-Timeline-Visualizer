@@ -4,8 +4,9 @@ import { fileURLToPath } from 'node:url';
 import { loadDataset, datasetSummary } from './timeline/parse.js';
 import { resolvePeriod, selectPeriod } from './timeline/select.js';
 import { buildPlan } from './planner/plan.js';
-import { resolveGeocodeRequests } from './planner/geocode.js';
-import { captureStill, captureVideo } from './render/capture.js';
+import { resolveGeocodeRequests, resolveNearPlace } from './planner/geocode.js';
+import { filterSelectionByRadius, selectionRecordCount } from './timeline/filter.js';
+import { captureStill, captureVideo, validateMusicFile } from './render/capture.js';
 import {
   HELP_TEXT,
   parseArgs,
@@ -61,6 +62,7 @@ export function planSummary(plan) {
       label: plan.meta.periodLabel,
       startDate: plan.source.startDate,
       endDate: plan.source.endDate,
+      near: plan.source.near,
     },
     video: {
       width: plan.meta.width,
@@ -115,7 +117,26 @@ export async function runCli(argv, { cwd = process.cwd() } = {}) {
   const inputPath = path.resolve(cwd, input);
   const dataset = loadDataset(inputPath);
   const period = resolvePeriod(dataset, opts);
-  const selection = selectPeriod(dataset, period);
+  let selection = selectPeriod(dataset, period);
+  let near = null;
+  if (opts.near != null || opts.radius != null) {
+    const radiusKm =
+      opts.radius != null
+        ? parseNumberOption(opts.radius, '--radius', { min: 1, max: 2000 })
+        : 50;
+    const nearValue = opts.near ?? 'HOME';
+    const place = await resolveNearPlace(nearValue, dataset, {
+      log: (line) => console.log(line),
+    });
+    selection = filterSelectionByRadius(selection, place.center, radiusKm);
+    if (selectionRecordCount(selection) === 0) {
+      throw new Error(
+        `No Timeline records in ${period.label} within ${radiusKm} km of ${place.label}. Try a larger --radius or a different period.`,
+      );
+    }
+    selection.near = { label: place.label, center: place.center, radiusKm };
+    near = selection.near;
+  }
   const isPreview = Boolean(opts.preview);
 
   const size = parseSize(opts.size ?? (isPreview ? '540x960' : '1080x1920'));
@@ -124,6 +145,14 @@ export async function runCli(argv, { cwd = process.cwd() } = {}) {
     opts.duration != null ? parseNumberOption(opts.duration, '--duration', { min: 3, max: 180 }) : undefined;
   const units = opts.units ?? 'km';
   const basemap = opts.basemap ?? 'openfreemap';
+  if (basemap !== 'openfreemap' && basemap !== 'carto') {
+    throw new Error(`Unknown --basemap "${basemap}". Use openfreemap or carto.`);
+  }
+  if (basemap === 'carto' && !process.env.CARTO_API_KEY) {
+    console.log(
+      'Note: CARTO_API_KEY is not set. CARTO vector styles load without a key today, but a free key is recommended: https://carto.com/basemaps/apikey/',
+    );
+  }
 
   const planOptions = {
     dataset,
@@ -135,6 +164,7 @@ export async function runCli(argv, { cwd = process.cwd() } = {}) {
     units,
     labels: opts.labels !== false,
     basemap,
+    cartoKey: process.env.CARTO_API_KEY,
   };
 
   let plan;
@@ -159,6 +189,11 @@ export async function runCli(argv, { cwd = process.cwd() } = {}) {
   console.log(
     `Selection: ${period.label} (${period.startDate} → ${period.endDate}) · ${describeSelection(selection)}`,
   );
+  if (near) {
+    console.log(
+      `Near: within ${near.radiusKm} km of ${near.label} (${near.center.lat.toFixed(4)}, ${near.center.lon.toFixed(4)})`,
+    );
+  }
   console.log(
     `Journey: ${fmtInt(plan.route.trailCount)} ground trails · ${plan.route.arcs.length} transit arcs · ${formatDistanceValue(plan.stats.distanceKm, units)} ${units} recorded · ${plan.stats.days} days · ${plan.stats.places} places`,
   );
@@ -208,14 +243,24 @@ export async function runCli(argv, { cwd = process.cwd() } = {}) {
     outPath = path.resolve(cwd, 'out', `recap-${period.slug}${isPreview ? '-preview' : ''}.mp4`);
   }
 
+  let musicPath = null;
+  if (opts.music && String(opts.music).toLowerCase() !== 'none') {
+    musicPath = path.resolve(cwd, opts.music);
+    validateMusicFile(musicPath);
+  }
+
   console.log(
     `Video: ${size.width}x${size.height} @ ${fps} fps · ${(plan.meta.durationMs / 1000).toFixed(1)} s (${plan.meta.frameCount} frames)${isPreview ? ' · preview' : ''}`,
   );
+  if (musicPath) {
+    console.log(`Audio: ${path.basename(musicPath)} (looped, trimmed and faded to the video length)`);
+  }
   console.log(`Rendering with Chrome + FFmpeg → ${outPath}`);
 
   let lastReported = -1;
   const result = await captureVideo(plan, {
     outPath,
+    musicPath,
     log: (line) => console.log(line),
     onProgress: ({ frame, frameCount, percent, elapsedSec }) => {
       const bucket = Math.floor(percent / 10);
@@ -231,8 +276,9 @@ export async function runCli(argv, { cwd = process.cwd() } = {}) {
   });
 
   const p = result.probe;
+  const audioLabel = p.hasAudio ? ` + ${p.audioCodec} audio` : '';
   console.log(
-    `Wrote ${outPath} · ${size.width}x${size.height} · ${(p.durationSec ?? 0).toFixed(2)} s · ${p.codec}/${p.pixelFormat} · ${(p.sizeBytes / 1_048_576).toFixed(1)} MB · rendered in ${result.elapsedSec.toFixed(1)} s`,
+    `Wrote ${outPath} · ${size.width}x${size.height} · ${(p.durationSec ?? 0).toFixed(2)} s · ${p.codec}/${p.pixelFormat}${audioLabel} · ${(p.sizeBytes / 1_048_576).toFixed(1)} MB · rendered in ${result.elapsedSec.toFixed(1)} s`,
   );
   return 0;
 }

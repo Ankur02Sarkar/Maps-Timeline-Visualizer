@@ -8,6 +8,7 @@ import {
 } from './slices.js';
 
 export const DEFAULT_MAX_ZOOM = 14.5;
+export const BASE_FOCUS_RADIUS_KM = 28;
 
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 
@@ -89,9 +90,7 @@ function boundsOfSlices(slices) {
  * points are within 18 km). If a selection has too few core points, fall back
  * to the unfiltered slices.
  */
-const BASE_FOCUS_RADIUS_KM = 28;
-
-function focusHomeSlices(homeSlices, anchor) {
+function focusHomeSlices(homeSlices, anchor, focusRadiusKm = BASE_FOCUS_RADIUS_KM) {
   const out = [];
   for (const slice of homeSlices) {
     let coords = [];
@@ -126,7 +125,7 @@ function focusHomeSlices(homeSlices, anchor) {
     };
     for (let i = 0; i < slice.coords.length; i += 1) {
       const coord = slice.coords[i];
-      if (haversineCoordKm([anchor.lon, anchor.lat], coord) <= BASE_FOCUS_RADIUS_KM) {
+      if (haversineCoordKm([anchor.lon, anchor.lat], coord) <= focusRadiusKm) {
         coords.push(coord);
         times.push(slice.times[i]);
         dates.push(slice.dates[i]);
@@ -174,9 +173,15 @@ export function buildChapterPlan(selection, trace, dataset, options = {}) {
   const fps = Math.round(options.fps ?? 30);
   const padding = defaultPadding(width, height);
   const maxZoom = options.maxZoom ?? DEFAULT_MAX_ZOOM;
-  const baseAnchor = deriveBaseAnchor(dataset, selection);
+  const focus = options.focus ?? null;
+  const baseRadiusKm = focus ? Math.max(BASE_RADIUS_KM, focus.radiusKm + 1) : BASE_RADIUS_KM;
+  const focusRadiusKm = focus ? focus.radiusKm : BASE_FOCUS_RADIUS_KM;
+  const baseAnchor = focus
+    ? { lat: focus.center.lat, lon: focus.center.lon, source: 'focus' }
+    : deriveBaseAnchor(dataset, selection);
   const overallBounds = overallBoundsFrom(selection, trace);
   const homeSource = baseAnchor.source === 'home';
+  const nearLabel = focus?.label ?? null;
 
   const globalSlices = [];
   const homeSlices = [];
@@ -186,7 +191,7 @@ export function buildChapterPlan(selection, trace, dataset, options = {}) {
 
   for (let trailIndex = 0; trailIndex < trace.trails.length; trailIndex += 1) {
     const trail = trace.trails[trailIndex];
-    const pieces = splitTrailByBase(trail, baseAnchor, BASE_RADIUS_KM);
+    const pieces = splitTrailByBase(trail, baseAnchor, baseRadiusKm);
     for (const piece of pieces) {
       const slice = { ...piece.slice, zone: piece.zone, trailIndex };
       if (piece.zone === 'home') {
@@ -270,6 +275,9 @@ export function buildChapterPlan(selection, trace, dataset, options = {}) {
       overallBounds,
       baseAnchor,
       homeSource,
+      nearLabel,
+      baseRadiusKm,
+      focusRadiusKm,
       homeSlices,
       awaySlices,
       noTrails: true,
@@ -302,7 +310,7 @@ export function buildChapterPlan(selection, trace, dataset, options = {}) {
   }
 
   if (hasBase) {
-    const focusedSlices = focusHomeSlices(homeSlices, baseAnchor);
+    const focusedSlices = focusHomeSlices(homeSlices, baseAnchor, focusRadiusKm);
     const baseBounds = padBounds(boundsOfSlices(focusedSlices), 0.012);
     const baseCam = cameraForBounds(baseBounds, {
       width,
@@ -435,6 +443,9 @@ export function buildChapterPlan(selection, trace, dataset, options = {}) {
     overallBounds,
     baseAnchor,
     homeSource,
+    nearLabel,
+    baseRadiusKm,
+    focusRadiusKm,
     homeSlices,
     awaySlices,
     noTrails: false,

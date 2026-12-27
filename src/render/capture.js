@@ -1,4 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { once } from 'node:events';
@@ -23,10 +24,8 @@ export function probeVideo(filePath) {
     [
       '-v',
       'error',
-      '-select_streams',
-      'v:0',
       '-show_entries',
-      'stream=codec_name,width,height,r_frame_rate,pix_fmt,nb_frames',
+      'stream=codec_type,codec_name,width,height,r_frame_rate,pix_fmt,nb_frames,channels',
       '-show_entries',
       'format=duration,size',
       '-of',
@@ -39,7 +38,9 @@ export function probeVideo(filePath) {
     throw new Error(`ffprobe failed: ${result.stderr || result.error?.message || result.status}`);
   }
   const json = JSON.parse(result.stdout);
-  const stream = json.streams?.[0] ?? {};
+  const streams = json.streams ?? [];
+  const stream = streams.find((s) => s.codec_type === 'video') ?? {};
+  const audio = streams.find((s) => s.codec_type === 'audio') ?? null;
   return {
     codec: stream.codec_name,
     width: stream.width,
@@ -47,8 +48,46 @@ export function probeVideo(filePath) {
     frameRate: stream.r_frame_rate,
     pixelFormat: stream.pix_fmt,
     frames: stream.nb_frames ? Number(stream.nb_frames) : null,
+    hasAudio: Boolean(audio),
+    audioCodec: audio?.codec_name ?? null,
+    audioChannels: audio?.channels ?? null,
     durationSec: json.format?.duration ? Number(json.format.duration) : null,
     sizeBytes: json.format?.size ? Number(json.format.size) : null,
+  };
+}
+
+/** Validate an optional audio track before spending minutes on frame capture. */
+export function validateMusicFile(filePath) {
+  if (!filePath) return null;
+  if (!fs.existsSync(filePath)) {
+    throw new Error(`Music file not found: ${filePath}`);
+  }
+  const result = spawnSync(
+    FFPROBE,
+    [
+      '-v',
+      'error',
+      '-select_streams',
+      'a:0',
+      '-show_entries',
+      'stream=codec_name,channels,sample_rate:format=duration',
+      '-of',
+      'json',
+      filePath,
+    ],
+    { encoding: 'utf8' },
+  );
+  if (result.error || result.status !== 0) {
+    throw new Error(`Could not read music file ${filePath}: ${result.stderr || result.error?.message || result.status}`);
+  }
+  const json = JSON.parse(result.stdout);
+  const stream = json.streams?.[0];
+  if (!stream) throw new Error(`No audio stream found in ${filePath}. Use an MP3, M4A, WAV or similar audio file.`);
+  return {
+    codec: stream.codec_name,
+    channels: stream.channels,
+    sampleRate: stream.sample_rate ? Number(stream.sample_rate) : null,
+    durationSec: json.format?.duration ? Number(json.format.duration) : null,
   };
 }
 
@@ -121,7 +160,7 @@ export async function openRenderPage(plan, { log = () => {}, warm = false } = {}
     });
     try {
       await page.waitForFunction(() => window.__ready === true || window.__error, null, {
-        timeout: 120_000,
+        timeout: 600_000,
       });
     } catch (error) {
       const pageError = await page.evaluate(() => window.__error).catch(() => null);
@@ -182,7 +221,7 @@ export async function captureStill(plan, { timeSec = 0, outPath, log = () => {} 
   }
 }
 
-function spawnFfmpeg(outPath, fps, { crf = 18, preset = 'fast' } = {}) {
+function spawnFfmpeg(outPath, fps, { crf = 18, preset = 'fast', musicPath = null, durationSec = 0 } = {}) {
   const args = [
     '-y',
     '-hide_banner',
@@ -196,6 +235,11 @@ function spawnFfmpeg(outPath, fps, { crf = 18, preset = 'fast' } = {}) {
     String(fps),
     '-i',
     '-',
+  ];
+  if (musicPath) {
+    args.push('-stream_loop', '-1', '-i', musicPath);
+  }
+  args.push(
     '-vf',
     'scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709',
     '-c:v',
@@ -212,11 +256,34 @@ function spawnFfmpeg(outPath, fps, { crf = 18, preset = 'fast' } = {}) {
     'bt709',
     '-color_trc',
     'bt709',
-    '-movflags',
-    '+faststart',
-    '-an',
-    outPath,
-  ];
+  );
+  if (musicPath) {
+    const fadeOut = Math.min(2.0, Math.max(0.4, durationSec * 0.2));
+    const fadeIn = Math.min(1.2, Math.max(0.2, durationSec * 0.1));
+    const fadeOutStart = Math.max(0, durationSec - fadeOut);
+    args.push(
+      '-map',
+      '0:v:0',
+      '-map',
+      '1:a:0',
+      '-filter:a',
+      `volume=0.55,afade=t=in:st=0:d=${fadeIn.toFixed(2)},afade=t=out:st=${fadeOutStart.toFixed(2)}:d=${fadeOut.toFixed(2)}`,
+      '-c:a',
+      'aac',
+      '-b:a',
+      '160k',
+      '-ar',
+      '44100',
+      '-ac',
+      '2',
+      '-t',
+      durationSec.toFixed(3),
+      '-shortest',
+    );
+  } else {
+    args.push('-an');
+  }
+  args.push('-movflags', '+faststart', outPath);
   const child = spawn(FFMPEG, args, { stdio: ['pipe', 'ignore', 'pipe'] });
   let stderr = '';
   child.stderr.on('data', (chunk) => {
@@ -233,8 +300,12 @@ function spawnFfmpeg(outPath, fps, { crf = 18, preset = 'fast' } = {}) {
 /**
  * Render every frame deterministically and pipe PNGs into FFmpeg.
  */
-export async function captureVideo(plan, { outPath, log = () => {}, onProgress = () => {} }) {
+export async function captureVideo(
+  plan,
+  { outPath, log = () => {}, onProgress = () => {}, musicPath = null },
+) {
   ensureFfmpeg();
+  const audio = validateMusicFile(musicPath);
   await fsp.mkdir(path.dirname(path.resolve(outPath)), { recursive: true });
   const { fps, frameCount, width, height, durationMs } = plan.meta;
   const session = await openRenderPage(plan, { log, warm: true });
@@ -242,6 +313,8 @@ export async function captureVideo(plan, { outPath, log = () => {}, onProgress =
   const ff = spawnFfmpeg(outPath, fps, {
     crf: plan.meta.preview ? 21 : 18,
     preset: 'fast',
+    musicPath,
+    durationSec: durationMs / 1000,
   });
   let stdinError = null;
   ff.child.stdin.on('error', (error) => {
@@ -281,6 +354,9 @@ export async function captureVideo(plan, { outPath, log = () => {}, onProgress =
     if (probe.pixelFormat !== 'yuv420p') {
       throw new Error(`Unexpected pixel format: ${probe.pixelFormat}`);
     }
+    if (musicPath && !probe.hasAudio) {
+      throw new Error('Music was requested but the encoded video has no audio stream.');
+    }
     return {
       outPath,
       elapsedSec: (Date.now() - startedAt) / 1000,
@@ -288,6 +364,7 @@ export async function captureVideo(plan, { outPath, log = () => {}, onProgress =
       durationMs,
       fps,
       frameCount,
+      music: audio,
     };
   } catch (error) {
     try {

@@ -3,7 +3,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { extractPlaceName, resolveGeocodeRequests, loadGeocodeCache } from '../src/planner/geocode.js';
+import {
+  extractPlaceName,
+  parseNearCoordinate,
+  resolveGeocodeRequests,
+  resolveNearPlace,
+  loadGeocodeCache,
+} from '../src/planner/geocode.js';
 import { geocodeKey, requestZoom } from '../src/planner/placeKey.js';
 import { clusterVisits, progressNearCoord } from '../src/planner/labels.js';
 
@@ -120,6 +126,80 @@ test('a network failure stops the geocode batch instead of retrying every coordi
   assert.equal(calls, 1);
   assert.equal(result.aborted, true);
   assert.deepEqual(result.names, {});
+});
+
+test('parseNearCoordinate accepts lat,lon pairs and rejects malformed values', () => {
+  assert.deepEqual(parseNearCoordinate('12.9716,77.5946'), { lat: 12.9716, lon: 77.5946 });
+  assert.deepEqual(parseNearCoordinate(' 22.57 , 88.36 '), { lat: 22.57, lon: 88.36 });
+  assert.equal(parseNearCoordinate('Bengaluru'), null);
+  assert.equal(parseNearCoordinate('91,77'), null);
+  assert.equal(parseNearCoordinate('12.97, 181'), null);
+  assert.equal(parseNearCoordinate('12.97'), null);
+});
+
+test('resolveNearPlace handles coordinates, Home/Work and cached search results', async () => {
+  const cacheDir = await fs.mkdtemp(path.join(os.tmpdir(), 'recap-near-'));
+  const dataset = {
+    frequentPlaces: [{ label: 'HOME', lat: 12.97, lon: 77.70 }],
+  };
+  const coords = await resolveNearPlace('12.97,77.59', dataset, { cacheDir });
+  assert.equal(coords.source, 'coords');
+  assert.deepEqual(coords.center, { lat: 12.97, lon: 77.59 });
+
+  const home = await resolveNearPlace('home', dataset, { cacheDir });
+  assert.equal(home.source, 'frequent');
+  assert.equal(home.label, 'Home');
+  assert.deepEqual(home.center, { lat: 12.97, lon: 77.70 });
+
+  const searches = [];
+  const fakeFetch = async (url) => {
+    searches.push(url);
+    return {
+      ok: true,
+      status: 200,
+      json: async () => [{ lat: '22.572646', lon: '88.363895', name: 'Kolkata', display_name: 'Kolkata, West Bengal, India' }],
+    };
+  };
+  const found = await resolveNearPlace('Kolkata', dataset, {
+    cacheDir,
+    fetchImpl: fakeFetch,
+    delayMs: 0,
+    now: () => 5_000_000,
+  });
+  assert.equal(found.source, 'search');
+  assert.equal(found.label, 'Kolkata');
+  assert.deepEqual(found.center, { lat: 22.572646, lon: 88.363895 });
+  assert.equal(searches.length, 1);
+  assert.ok(searches[0].includes('/search?format=jsonv2&q=Kolkata'));
+
+  const cached = await resolveNearPlace('kolkata', dataset, {
+    cacheDir,
+    fetchImpl: async () => {
+      throw new Error('network should not be called for a cached search');
+    },
+    now: () => 5_000_000 + 1000,
+  });
+  assert.equal(cached.source, 'search-cache');
+  assert.equal(cached.label, 'Kolkata');
+
+  await assert.rejects(
+    () =>
+      resolveNearPlace('Nowhereville', dataset, {
+        cacheDir,
+        fetchImpl: async () => ({ ok: true, status: 200, json: async () => [] }),
+      }),
+    /No place found for --near/,
+  );
+  await assert.rejects(
+    () =>
+      resolveNearPlace('Offlineplace', dataset, {
+        cacheDir,
+        fetchImpl: async () => {
+          throw new TypeError('fetch failed');
+        },
+      }),
+    /pass coordinates instead/,
+  );
 });
 
 test('clusterVisits groups nearby visits by dwell time', () => {

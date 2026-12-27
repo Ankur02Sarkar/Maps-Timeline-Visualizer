@@ -1,7 +1,6 @@
 import { haversineKm } from '../timeline/geo.js';
 import { formatDateRange } from '../timeline/select.js';
 import { geocodeKey, requestZoom } from './placeKey.js';
-import { BASE_RADIUS_KM } from './slices.js';
 
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 
@@ -157,7 +156,8 @@ export function buildLabelPlan({ selection, dataset, chapterPlan, names = {} }) 
     const baseCityKey = requestKeyFor(requests, [baseAnchor.lon, baseAnchor.lat], 'city');
     const baseCityName = names[baseCityKey] ?? null;
 
-    if (homePlace && homeSource) {
+    const nearRegion = withinBounds(homePlace, baseChapter.bounds, 0.05);
+    if (homePlace && nearRegion && (homeSource || visitedNear(selection, homePlace, 0.8))) {
       const nearProgress = progressNearCoord(baseChapter.steps, [homePlace.lon, homePlace.lat], 0.8);
       addLabel({
         id: 'home',
@@ -171,7 +171,11 @@ export function buildLabelPlan({ selection, dataset, chapterPlan, names = {} }) 
       });
     }
 
-    if (workPlace && visitedNear(selection, workPlace, 0.45)) {
+    if (
+      workPlace &&
+      withinBounds(workPlace, baseChapter.bounds, 0.05) &&
+      visitedNear(selection, workPlace, 0.45)
+    ) {
       const nearProgress = progressNearCoord(baseChapter.steps, [workPlace.lon, workPlace.lat], 0.9);
       addLabel({
         id: 'work',
@@ -186,7 +190,7 @@ export function buildLabelPlan({ selection, dataset, chapterPlan, names = {} }) 
     }
 
     const baseVisits = selection.visits.filter(
-      (v) => haversineKm(v, baseAnchor) <= BASE_RADIUS_KM + 12,
+      (v) => haversineKm(v, baseAnchor) <= chapterPlan.baseRadiusKm + 12,
     );
     const clusters = clusterVisits(baseVisits, 1.5, range);
     const maxStops = baseVisits.length > 300 ? 3 : baseVisits.length > 60 ? 2 : 1;
@@ -224,9 +228,10 @@ export function buildLabelPlan({ selection, dataset, chapterPlan, names = {} }) 
       });
     }
 
+    const hasHomeLabel = labels.some((l) => l.id === 'home');
     let chip;
-    if (homePlace && homeSource) chip = baseCityName ? `Home · ${baseCityName}` : 'Home';
-    else chip = baseCityName ?? 'Home base';
+    if (hasHomeLabel) chip = baseCityName ? `Home · ${baseCityName}` : 'Home';
+    else chip = baseCityName ?? chapterPlan.nearLabel ?? (homeSource ? 'Home' : 'Home base');
     chapterTexts[baseChapter.id] = {
       chipTitle: chip,
       placeNames: [baseCityName].filter(Boolean),
