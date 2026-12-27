@@ -1,0 +1,19 @@
+node_modules/
+.DS_Store
+
+# Personal location data must never be committed.
+/Timeline.json
+/location-history.json
+/preset-recap-us.jpg
+/Takeout*
+*.timeline.json
+*.location-history.json
+
+# Generated artefacts and caches
+/out/
+/samples/
+/.cache/
+/tmp/
+*.mp4
+*.mov
+*.webm

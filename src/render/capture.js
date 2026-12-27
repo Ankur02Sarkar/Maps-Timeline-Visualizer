@@ -1,0 +1,298 @@
+import { spawn, spawnSync } from 'node:child_process';
+import fsp from 'node:fs/promises';
+import path from 'node:path';
+import { once } from 'node:events';
+import { chromium } from 'playwright-core';
+import { startRenderServer } from './server.js';
+
+const FFMPEG = process.env.RECAP_FFMPEG ?? 'ffmpeg';
+const FFPROBE = process.env.RECAP_FFPROBE ?? 'ffprobe';
+
+export function ensureFfmpeg() {
+  const result = spawnSync(FFMPEG, ['-version'], { encoding: 'utf8' });
+  if (result.error || result.status !== 0) {
+    throw new Error(
+      `FFmpeg is required but could not be run (${result.error?.message ?? `exit ${result.status}`}). Install ffmpeg and try again.`,
+    );
+  }
+}
+
+export function probeVideo(filePath) {
+  const result = spawnSync(
+    FFPROBE,
+    [
+      '-v',
+      'error',
+      '-select_streams',
+      'v:0',
+      '-show_entries',
+      'stream=codec_name,width,height,r_frame_rate,pix_fmt,nb_frames',
+      '-show_entries',
+      'format=duration,size',
+      '-of',
+      'json',
+      filePath,
+    ],
+    { encoding: 'utf8' },
+  );
+  if (result.error || result.status !== 0) {
+    throw new Error(`ffprobe failed: ${result.stderr || result.error?.message || result.status}`);
+  }
+  const json = JSON.parse(result.stdout);
+  const stream = json.streams?.[0] ?? {};
+  return {
+    codec: stream.codec_name,
+    width: stream.width,
+    height: stream.height,
+    frameRate: stream.r_frame_rate,
+    pixelFormat: stream.pix_fmt,
+    frames: stream.nb_frames ? Number(stream.nb_frames) : null,
+    durationSec: json.format?.duration ? Number(json.format.duration) : null,
+    sizeBytes: json.format?.size ? Number(json.format.size) : null,
+  };
+}
+
+async function launchBrowser() {
+  const launchOptions = {
+    headless: process.env.RECAP_HEADED === '1' ? false : true,
+    args: [
+      '--hide-scrollbars',
+      '--force-color-profile=srgb',
+      '--disable-background-timer-throttling',
+      '--disable-renderer-backgrounding',
+      '--disable-backgrounding-occluded-windows',
+      '--disable-features=Translate,BackForwardCache',
+      '--enable-webgl',
+      '--ignore-gpu-blocklist',
+    ],
+  };
+  if (process.env.RECAP_CHROME_PATH) {
+    launchOptions.executablePath = process.env.RECAP_CHROME_PATH;
+  } else {
+    launchOptions.channel = process.env.RECAP_CHROME_CHANNEL ?? 'chrome';
+  }
+  try {
+    return await chromium.launch(launchOptions);
+  } catch (error) {
+    throw new Error(
+      `Could not launch Chrome for rendering. Install Google Chrome, or set RECAP_CHROME_PATH to a Chromium executable. (${error.message})`,
+    );
+  }
+}
+
+async function openRenderPage(plan, { log = () => {} } = {}) {
+  const { width, height } = plan.meta;
+  const server = await startRenderServer(plan);
+  const logs = [];
+  const errors = [];
+  const browser = await launchBrowser();
+  let page;
+  try {
+    const context = await browser.newContext({
+      viewport: { width, height },
+      deviceScaleFactor: 1,
+      colorScheme: 'light',
+      locale: 'en-US',
+      timezoneId: 'UTC',
+      reducedMotion: 'no-preference',
+    });
+    page = await context.newPage();
+    page.on('console', (message) => {
+      const text = `[${message.type()}] ${message.text()}`;
+      logs.push(text);
+      if (message.type() === 'error') errors.push(text);
+    });
+    page.on('pageerror', (error) => {
+      const text = `[pageerror] ${error.message}`;
+      logs.push(text);
+      errors.push(text);
+    });
+    page.on('requestfailed', (request) => {
+      const failure = request.failure()?.errorText ?? 'failed';
+      // Tile requests can be cancelled by MapLibre while panning; keep them as info.
+      logs.push(`[requestfailed] ${request.url()} (${failure})`);
+    });
+
+    await page.goto(server.url, { waitUntil: 'domcontentloaded', timeout: 60_000 });
+    try {
+      await page.waitForFunction(() => window.__ready === true || window.__error, null, {
+        timeout: 120_000,
+      });
+    } catch (error) {
+      const pageError = await page.evaluate(() => window.__error).catch(() => null);
+      throw new Error(
+        `Renderer did not initialise: ${pageError ?? error.message}\n${logs.slice(-8).join('\n')}`,
+      );
+    }
+    const initError = await page.evaluate(() => window.__error);
+    if (initError) {
+      throw new Error(`Renderer failed: ${initError}\n${logs.slice(-8).join('\n')}`);
+    }
+    await page.evaluate(() => document.fonts.ready);
+    log('  renderer ready');
+
+    const cdp = await page.context().newCDPSession(page);
+    return {
+      page,
+      cdp,
+      logs,
+      close: async () => {
+        try {
+          await cdp.detach();
+        } catch {
+          /* ignore */
+        }
+        await browser.close().catch(() => {});
+        await server.close();
+      },
+    };
+  } catch (error) {
+    await browser.close().catch(() => {});
+    await server.close();
+    throw error;
+  }
+}
+
+async function screenshotPng(cdp) {
+  const shot = await cdp.send('Page.captureScreenshot', {
+    format: 'png',
+    fromSurface: true,
+    captureBeyondViewport: false,
+    optimizeForSpeed: true,
+  });
+  return Buffer.from(shot.data, 'base64');
+}
+
+/** Render a single frame to PNG. timeSec is measured from the start of the video. */
+export async function captureStill(plan, { timeSec = 0, outPath, log = () => {} }) {
+  await fsp.mkdir(path.dirname(path.resolve(outPath)), { recursive: true });
+  const session = await openRenderPage(plan, { log });
+  try {
+    await session.page.evaluate((ms) => window.__renderAt(ms), timeSec * 1000);
+    const buffer = await screenshotPng(session.cdp);
+    await fsp.writeFile(outPath, buffer);
+    return { outPath, timeSec, bytes: buffer.length, logs: session.logs };
+  } finally {
+    await session.close();
+  }
+}
+
+function spawnFfmpeg(outPath, fps, { crf = 18, preset = 'fast' } = {}) {
+  const args = [
+    '-y',
+    '-hide_banner',
+    '-loglevel',
+    'error',
+    '-f',
+    'image2pipe',
+    '-vcodec',
+    'png',
+    '-framerate',
+    String(fps),
+    '-i',
+    '-',
+    '-vf',
+    'scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709',
+    '-c:v',
+    'libx264',
+    '-preset',
+    preset,
+    '-crf',
+    String(crf),
+    '-pix_fmt',
+    'yuv420p',
+    '-colorspace',
+    'bt709',
+    '-color_primaries',
+    'bt709',
+    '-color_trc',
+    'bt709',
+    '-movflags',
+    '+faststart',
+    '-an',
+    outPath,
+  ];
+  const child = spawn(FFMPEG, args, { stdio: ['pipe', 'ignore', 'pipe'] });
+  let stderr = '';
+  child.stderr.on('data', (chunk) => {
+    stderr += chunk.toString();
+    if (stderr.length > 20_000) stderr = stderr.slice(-20_000);
+  });
+  const exited = new Promise((resolve) => {
+    child.on('close', (code, signal) => resolve({ code, signal }));
+    child.on('error', (error) => resolve({ code: -1, signal: null, error }));
+  });
+  return { child, exited, getStderr: () => stderr };
+}
+
+/**
+ * Render every frame deterministically and pipe PNGs into FFmpeg.
+ */
+export async function captureVideo(plan, { outPath, log = () => {}, onProgress = () => {} }) {
+  ensureFfmpeg();
+  await fsp.mkdir(path.dirname(path.resolve(outPath)), { recursive: true });
+  const { fps, frameCount, width, height, durationMs } = plan.meta;
+  const session = await openRenderPage(plan, { log });
+  const startedAt = Date.now();
+  const ff = spawnFfmpeg(outPath, fps, {
+    crf: plan.meta.preview ? 21 : 18,
+    preset: 'fast',
+  });
+  let stdinError = null;
+  ff.child.stdin.on('error', (error) => {
+    stdinError = error;
+  });
+
+  try {
+    let lastReported = -1;
+    for (let frame = 0; frame < frameCount; frame += 1) {
+      if (stdinError) throw new Error(`FFmpeg closed its input early: ${stdinError.message}`);
+      const ms = (frame / fps) * 1000;
+      await session.page.evaluate((t) => window.__renderAt(t), ms);
+      const png = await screenshotPng(session.cdp);
+      if (!ff.child.stdin.write(png)) {
+        await once(ff.child.stdin, 'drain');
+      }
+      const pct = Math.floor(((frame + 1) / frameCount) * 100);
+      if (pct >= lastReported + 10 || frame === frameCount - 1) {
+        lastReported = pct;
+        onProgress({
+          frame,
+          frameCount,
+          percent: pct,
+          elapsedSec: (Date.now() - startedAt) / 1000,
+        });
+      }
+    }
+    ff.child.stdin.end();
+    const exit = await ff.exited;
+    if (exit.code !== 0) {
+      throw new Error(`FFmpeg failed (exit ${exit.code}): ${ff.getStderr() || exit.error?.message || ''}`);
+    }
+    const probe = probeVideo(outPath);
+    if (probe.width !== width || probe.height !== height) {
+      throw new Error(`Unexpected video size: got ${probe.width}x${probe.height}, expected ${width}x${height}`);
+    }
+    if (probe.pixelFormat !== 'yuv420p') {
+      throw new Error(`Unexpected pixel format: ${probe.pixelFormat}`);
+    }
+    return {
+      outPath,
+      elapsedSec: (Date.now() - startedAt) / 1000,
+      probe,
+      durationMs,
+      fps,
+      frameCount,
+    };
+  } catch (error) {
+    try {
+      ff.child.kill('SIGKILL');
+    } catch {
+      /* ignore */
+    }
+    await fsp.rm(outPath, { force: true }).catch(() => {});
+    throw error;
+  } finally {
+    await session.close();
+  }
+}

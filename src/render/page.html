@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Timeline Recap Renderer</title>
+    <link rel="stylesheet" href="/vendor/maplibre/maplibre-gl.css" />
+    <link rel="stylesheet" href="/render/renderer.css" />
+  </head>
+  <body>
+    <main id="stage">
+      <div id="map" aria-hidden="true"></div>
+      <div id="labels" aria-hidden="true"></div>
+
+      <header id="topbar">
+        <div id="period-chip" class="chip chip-dark">
+          <span class="chip-dot"></span>
+          <span id="period-text"></span>
+        </div>
+        <div id="chapter-chip" class="chip chip-dark chapter-chip" hidden>
+          <span id="chapter-text"></span>
+        </div>
+        <div id="date-chip" class="chip chip-light">
+          <span id="date-text"></span>
+        </div>
+      </header>
+
+      <div id="route-marker" aria-hidden="true">
+        <span class="marker-core"></span>
+      </div>
+
+      <section id="stats-card" aria-label="Journey summary">
+        <div class="distance-line">
+          <span id="distance-value">0</span>
+          <span id="distance-unit">km</span>
+        </div>
+        <div id="card-subtitle"></div>
+        <div id="stats-line"></div>
+        <div id="credit"></div>
+      </section>
+    </main>
+    <script type="module" src="/render/renderer.js"></script>
+  </body>
+</html>

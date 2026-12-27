@@ -1,0 +1,22 @@
+{
+  "name": "timeline-recap",
+  "version": "0.1.0",
+  "description": "Turn a Google Maps Timeline export into a real-map recap video.",
+  "type": "module",
+  "private": true,
+  "bin": {
+    "recap": "bin/recap.js"
+  },
+  "scripts": {
+    "recap": "node bin/recap.js",
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "@fontsource-variable/archivo": "^6.0.1",
+    "maplibre-gl": "^6.23.1",
+    "playwright-core": "^1.66.1"
+  }
+}
